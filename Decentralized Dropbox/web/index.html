@@ -1,0 +1,403 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Decentralized Personal Dropbox — Demo</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial; margin: 20px; }
+    .box { border: 1px solid #ddd; padding: 12px; border-radius: 8px; margin-bottom: 12px; }
+    button { padding: 8px 12px; border-radius:6px; }
+    #files { margin-top: 8px; }
+    pre { background:#f7f7f7; padding:8px; border-radius:6px; max-height:300px; overflow:auto; }
+  </style>
+</head>
+<body>
+  <h1>Decentralized Personal Dropbox — Demo</h1>
+  <div class="box">
+    <label>Workspace key (keeps files encrypted locally). Leave empty to auto-generate:</label><br/>
+    <input id="keyInput" placeholder="passphrase or leave blank" style="width:60%"/>
+    <button id="genKey">Generate & use</button>
+    <div style="margin-top:8px">Peer ID: <b id="peerId">-</b></div>
+    <div>Connected peers: <span id="peerCount">0</span></div>
+  </div>
+
+  <div class="box">
+    <input type="file" id="fileInput" multiple />
+    <button id="addFiles">Add files</button>
+    <div id="files"></div>
+  </div>
+
+  <div class="box">
+    <h3>Debug / Log</h3>
+    <pre id="log"></pre>
+  </div>
+
+  <script src="https://unpkg.com/automerge@1.0.1/dist/automerge.js"></script>
+  <script src="https://unpkg.com/simple-peer@9.11.1/simplepeer.min.js"></script>
+  <script>
+  // Main client script
+  // Uses:
+  //  - WebSocket signaling to server /ws
+  //  - simple-peer for WebRTC DataChannels
+  //  - Automerge for CRDT metadata (file index)
+  //  - AES-GCM for encryption, SHA-256 for chunk hashes
+  (async function(){
+    const logEl = id('log'), filesEl = id('files');
+    function log(...a){ logEl.textContent += a.join(' ') + "\n"; logEl.scrollTop = logEl.scrollHeight; }
+    function id(x){ return document.getElementById(x); }
+
+    // --- utilities (crypto) ---
+    async function sha256Hex(buffer){
+      const hash = await crypto.subtle.digest('SHA-256', buffer);
+      return Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('');
+    }
+    async function deriveKeyFromPass(pass){
+      // derive 256-bit AES-GCM key via PBKDF2
+      const enc = new TextEncoder().encode(pass);
+      const salt = new Uint8Array([1,2,3,4,5,6,7,8]);
+      const baseKey = await crypto.subtle.importKey('raw', enc, 'PBKDF2', false, ['deriveKey']);
+      const key = await crypto.subtle.deriveKey(
+        {name:'PBKDF2', salt, iterations: 200000, hash:'SHA-256'},
+        baseKey,
+        {name:'AES-GCM', length:256},
+        false,
+        ['encrypt','decrypt']
+      );
+      return key;
+    }
+    async function encryptChunk(key, data){
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, data);
+      // return iv + ct as base64
+      const combined = new Uint8Array(iv.byteLength + ct.byteLength);
+      combined.set(iv,0); combined.set(new Uint8Array(ct), iv.byteLength);
+      return arrayBufferToBase64(combined.buffer);
+    }
+    async function decryptChunk(key, b64){
+      const buf = base64ToArrayBuffer(b64);
+      const iv = buf.slice(0,12); const ct = buf.slice(12);
+      const plain = await crypto.subtle.decrypt({name:'AES-GCM', iv:new Uint8Array(iv)}, key, ct);
+      return plain;
+    }
+    function arrayBufferToBase64(buffer){
+      let binary = '';
+      const bytes = new Uint8Array(buffer);
+      const len = bytes.byteLength;
+      for (let i=0;i<len;i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary);
+    }
+    function base64ToArrayBuffer(base64){
+      const binary = atob(base64);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i=0;i<len;i++) bytes[i] = binary.charCodeAt(i);
+      return bytes.buffer;
+    }
+
+    // --- state ---
+    const PEER_ID = localStorage.getItem('dp_peer_id') || ('p_' + Math.random().toString(36).slice(2,10));
+    id('peerId').textContent = PEER_ID;
+    localStorage.setItem('dp_peer_id', PEER_ID);
+    let key = null;
+    let rawPass = localStorage.getItem('dp_passphrase') || '';
+    id('keyInput').value = rawPass;
+    if (!rawPass){
+      // generate ephemeral passphrase stored locally
+      rawPass = localStorage.getItem('dp_passphrase') || ('kp_' + Math.random().toString(36).slice(2,18));
+      localStorage.setItem('dp_passphrase', rawPass);
+      id('keyInput').value = rawPass;
+    }
+    id('genKey').addEventListener('click', ()=>{
+      const v = id('keyInput').value || ('kp_' + Math.random().toString(36).slice(2,18));
+      rawPass = v; localStorage.setItem('dp_passphrase', rawPass);
+      initKey();
+      log('Using passphrase set (stored in localStorage).');
+    });
+    async function initKey(){
+      key = await deriveKeyFromPass(rawPass);
+    }
+    await initKey();
+
+    // Automerge doc for file metadata
+    let doc = Automerge.init();
+    doc = Automerge.change(doc, d => { if(!d.files) d.files = {}; });
+    let docHeads = Automerge.getHeads(doc);
+
+    // local chunk store (hash->base64 encrypted data)
+    const chunkStore = {}; // persisted in localStorage sometimes
+    // try to load previous store
+    try {
+      const prev = localStorage.getItem('dp_chunks_v1');
+      if (prev) Object.assign(chunkStore, JSON.parse(prev));
+    } catch(e){}
+
+    // save chunkStore periodically
+    setInterval(()=>{ try{ localStorage.setItem('dp_chunks_v1', JSON.stringify(chunkStore)); }catch(e){} }, 5000);
+
+    // --- signaling to Go server ---
+    const ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://') + location.host + '/ws');
+    const peers = {}; // id -> {peer: SimplePeer, state: 'connected'|'connecting'|'disconnected'}
+    ws.addEventListener('open', ()=> {
+      log('WebSocket connected to signaling server.');
+      ws.send(JSON.stringify({type:'hello', id: PEER_ID}));
+    });
+    ws.addEventListener('message', async (ev)=>{
+      try {
+        const msg = JSON.parse(ev.data);
+        handleSignalMessage(msg);
+      } catch(e){ log('bad ws msg', e); }
+    });
+
+    function sendSignal(to, obj){
+      obj.from = PEER_ID;
+      if (to) obj.to = to;
+      ws.send(JSON.stringify(obj));
+    }
+
+    async function handleSignalMessage(msg){
+      if (msg.type === 'peers'){
+        const list = msg.peers || [];
+        id('peerCount').textContent = list.length;
+        log('Peers on server:', list.join(', '));
+        // initiate connection to each
+        for (const pid of list){
+          if (pid === PEER_ID) continue;
+          if (!peers[pid]) createPeer(pid, true);
+        }
+      } else if (msg.type === 'peer-join'){
+        log('peer joined:', msg.peer_id);
+        id('peerCount').textContent = (parseInt(id('peerCount').textContent)||0) + 1;
+        if (msg.peer_id !== PEER_ID && !peers[msg.peer_id]) createPeer(msg.peer_id, false);
+      } else if (msg.type === 'peer-leave'){
+        log('peer left:', msg.peer_id);
+        if (peers[msg.peer_id] && peers[msg.peer_id].peer) peers[msg.peer_id].peer.destroy();
+        delete peers[msg.peer_id];
+        id('peerCount').textContent = Math.max(0, (parseInt(id('peerCount').textContent)||1)-1);
+      } else {
+        // messages forwarded from other peers; include signaling data for simple-peer
+        const from = msg.from;
+        if (!from || from === PEER_ID) return;
+        if (!peers[from]) createPeer(from, false);
+        const p = peers[from].peer;
+        // feed data to simple-peer
+        if (msg.signal) {
+          p.signal(msg.signal);
+        } else if (msg.type === 'relay') {
+          // a generic application message (not used)
+        } else {
+          // other forwarded non-signal messages (ignored)
+        }
+      }
+    }
+
+    function createPeer(remoteId, initiator){
+      log('createPeer', remoteId, 'initiator=', initiator);
+      const sp = new SimplePeer({initiator: initiator, trickle: true, config: {iceServers: [{urls: 'stun:stun.l.google.com:19302'}]}});
+      peers[remoteId] = {peer: sp, state: 'connecting'};
+
+      sp.on('signal', data => {
+        sendSignal(remoteId, {signal: data});
+      });
+      sp.on('connect', () => {
+        log('connected to', remoteId);
+        peers[remoteId].state = 'connected';
+        // send current Automerge doc as snapshot
+        sendCRDTUpdate(remoteId);
+      });
+      sp.on('data', async d => {
+        // data is binary or string; we expect stringified JSON for control messages
+        try {
+          const s = new TextDecoder().decode(d);
+          const msg = JSON.parse(s);
+          await handleDataMessage(remoteId, msg);
+        } catch(e){
+          log('data parse error', e);
+        }
+      });
+      sp.on('close', ()=>{ log('peer closed', remoteId); peers[remoteId].state='disconnected'; });
+      sp.on('error', e=>{ log('peer error', remoteId, e); });
+
+      return sp;
+    }
+
+    // --- CRDT sync (Automerge) over datachannels ---
+    async function sendCRDTUpdate(to){
+      try {
+        const binary = Automerge.save(doc);
+        const payload = {type:'crdt_snapshot', data: arrayBufferToBase64(binary)};
+        broadcastJSON(payload, to);
+      } catch(e){ log('crdt send error', e); }
+    }
+
+    async function handleDataMessage(from, msg){
+      if (msg.type === 'crdt_snapshot'){
+        const bin = base64ToArrayBuffer(msg.data);
+        const remoteDoc = Automerge.load(bin);
+        // merge
+        const merged = Automerge.merge(doc, remoteDoc);
+        doc = merged;
+        log('merged CRDT from', from);
+        renderFileList();
+        // after merge, check for missing chunks and request them
+        await ensureHaveChunks();
+      } else if (msg.type === 'req_chunk'){
+        const h = msg.hash;
+        if (chunkStore[h]) {
+          // respond with chunk
+          const resp = {type:'chunk', hash:h, data: chunkStore[h]};
+          sendJSONToPeer(from, resp);
+          log('sent chunk', h, 'to', from);
+        }
+      } else if (msg.type === 'chunk'){
+        const h = msg.hash, data = msg.data;
+        if (!chunkStore[h]) {
+          chunkStore[h] = data;
+          log('received chunk', h, 'from', from);
+          // save and maybe reconstruct file if all chunks present
+          localStorage.setItem('dp_chunks_v1', JSON.stringify(chunkStore));
+        }
+      } else {
+        log('unknown data msg', msg);
+      }
+    }
+
+    function broadcastJSON(obj, exceptPeer){
+      const s = JSON.stringify(obj);
+      for (const pid in peers){
+        if (exceptPeer && pid===exceptPeer) continue;
+        const entry = peers[pid];
+        if (entry && entry.state === 'connected') try { entry.peer.send(s); } catch(e){ }
+      }
+    }
+    function sendJSONToPeer(pid, obj){
+      try {
+        const s = JSON.stringify(obj);
+        const p = peers[pid];
+        if (p && p.state === 'connected') p.peer.send(s);
+      } catch(e){ log('sendJSONToPeer err', e); }
+    }
+
+    // --- files: chunking and adding ---
+    id('addFiles').addEventListener('click', ()=> {
+      const input = id('fileInput');
+      if (input.files.length === 0) return alert('Choose files first');
+      for (let i=0;i<input.files.length;i++) {
+        processFile(input.files[i]);
+      }
+      input.value = '';
+    });
+
+    async function processFile(file){
+      log('processing file', file.name, file.size);
+      // chunk size 64KB
+      const CHUNK = 64*1024;
+      const reader = file.stream().getReader();
+      let chunks = [];
+      let done = false;
+      let offset = 0;
+      while(!done){
+        const {value, done: d} = await reader.read();
+        if (value) {
+          const arr = value.buffer;
+          // compute hash of plaintext chunk then encrypt
+          const hash = await sha256Hex(arr);
+          if (!chunkStore[hash]) {
+            const enc = await encryptChunk(key, arr);
+            chunkStore[hash] = enc;
+            log('stored chunk', hash);
+          } else {
+            log('dedupe chunk', hash);
+          }
+          chunks.push(hash);
+          offset += arr.byteLength;
+        }
+        done = d;
+      }
+      // create CRDT entry
+      const idstr = 'f_' + Math.random().toString(36).slice(2,10);
+      doc = Automerge.change(doc, d => {
+        d.files[idstr] = {name: file.name, size: file.size, chunks: chunks, mtime: (new Date()).toISOString()};
+      });
+      renderFileList();
+      // broadcast snapshot
+      sendCRDTUpdate();
+      await ensureHaveChunks(); // try to serve to peers
+    }
+
+    async function ensureHaveChunks(){
+      // scan doc for chunk hashes, request any missing ones from peers
+      const need = [];
+      for (const fid in doc.files){
+        const entry = doc.files[fid];
+        for (const h of entry.chunks || []) if (!chunkStore[h]) need.push(h);
+      }
+      if (need.length === 0) return;
+      log('missing chunks:', need.length);
+      // request each from peers (simple strategy)
+      for (const h of need){
+        broadcastJSON({type:'req_chunk', hash: h});
+      }
+    }
+
+    function renderFileList(){
+      filesEl.innerHTML = '';
+      for (const fid in doc.files){
+        const f = doc.files[fid];
+        const div = document.createElement('div');
+        div.className = 'box';
+        const haveAll = (f.chunks || []).every(h => !!chunkStore[h]);
+        div.innerHTML = `<b>${escapeHtml(f.name)}</b> — ${f.size} bytes — mtime ${f.mtime} — ${haveAll?'<span style="color:green">Available</span>':'<span style="color:orange">Missing chunks</span>'}
+          <br><button data-id="${fid}" class="dl">Download</button>
+          <button data-id="${fid}" class="show">Show hex</button>
+          `;
+        filesEl.appendChild(div);
+      }
+      // attach handlers
+      document.querySelectorAll('.dl').forEach(btn=>{
+        btn.onclick = async ()=> {
+          const fid = btn.getAttribute('data-id');
+          await downloadFile(fid);
+        };
+      });
+      document.querySelectorAll('.show').forEach(btn=>{
+        btn.onclick = async ()=> {
+          const fid = btn.getAttribute('data-id');
+          const f = doc.files[fid];
+          const haveAll = (f.chunks || []).every(h => !!chunkStore[h]);
+          if (!haveAll) {
+            alert('Missing chunks; requesting from peers. Wait a few seconds and try again.');
+            await ensureHaveChunks();
+            return;
+          }
+          // assemble
+          const buffers = [];
+          for (const h of f.chunks){
+            const plain = await decryptChunk(key, chunkStore[h]);
+            buffers.push(new Uint8Array(plain));
+          }
+          const total = buffers.reduce((s,b)=>s+b.byteLength,0);
+          const merged = new Uint8Array(total);
+          let off=0; for (const b of buffers){ merged.set(b, off); off += b.byteLength; }
+          // create blob URL and download
+          const blob = new Blob([merged], {type: 'application/octet-stream'});
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a'); a.href = url; a.download = f.name; a.click();
+          URL.revokeObjectURL(url);
+        };
+      });
+    }
+
+    // sanity escape
+    function escapeHtml(s){ return (''+s).replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+
+    // keep UI in sync: periodically broadcast snapshot if there are changes
+    setInterval(()=> sendCRDTUpdate(), 5000);
+
+    // initial render
+    renderFileList();
+
+  })();
+  </script>
+</body>
+</html>
